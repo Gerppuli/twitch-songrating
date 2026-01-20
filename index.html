@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Twitch Song Ratings - Final Edition</title>
+    <style>
+        :root { --twitch-purple: #9146ff; --bg: #0e0e10; --panel: #18181b; --success: #00ff7f; --warning: #ffdf00; --danger: #ff4d4d; }
+        body { font-family: 'Segoe UI', system-ui, sans-serif; background: var(--bg); color: #efeff1; margin: 0; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+        
+        #setup-bar { background: var(--panel); padding: 15px; display: flex; gap: 12px; border-bottom: 2px solid var(--twitch-purple); align-items: center; z-index: 10; }
+        .input-group { display: flex; flex-direction: column; font-size: 0.8rem; color: #adadb8; }
+        
+        input, button { padding: 10px; border-radius: 4px; border: 1px solid #3f3f46; background: #000; color: white; }
+        button { background: var(--twitch-purple); border: none; cursor: pointer; font-weight: bold; transition: 0.2s; min-width: 100px; }
+        button:hover:not(:disabled) { filter: brightness(1.2); }
+        button:disabled { background: #333; cursor: not-allowed; opacity: 0.6; }
+        .btn-danger { background: var(--danger); min-width: auto; padding: 5px 10px; font-size: 0.8rem; }
+
+        #main-content { flex-grow: 1; display: flex; flex-direction: column; align-items: center; padding: 20px; overflow-y: auto; }
+        #player-container { width: 720px; height: 405px; background: #000; display: none; margin-bottom: 20px; border: 4px solid #1f1f23; border-radius: 8px; overflow: hidden; }
+        
+        #score-display { font-size: 100px; font-weight: 900; display: none; }
+        #vote-count { font-size: 1.1rem; color: #adadb8; margin-bottom: 10px; display: none; }
+        #status-text { font-size: 1.4rem; font-weight: bold; margin-bottom: 10px; text-align: center; }
+        
+        .grid-view { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 20px; width: 100%; max-width: 1200px; margin-top: 20px; }
+        .card { background: var(--panel); border-radius: 8px; overflow: hidden; border: 1px solid #3f3f46; position: relative; animation: fadeIn 0.3s ease; text-decoration: none; color: inherit; display: block; }
+        .card.clickable:hover { border-color: var(--twitch-purple); transform: translateY(-2px); transition: 0.2s; }
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+        
+        .thumb { width: 100%; height: 140px; object-fit: cover; background: #000; border-bottom: 1px solid #3f3f46; }
+        .card-content { padding: 12px; }
+        .card-user { color: #bf94ff; font-weight: bold; font-size: 0.85rem; display: flex; justify-content: space-between; align-items: center; }
+        .card-title { font-size: 0.95rem; margin: 8px 0; height: 2.4em; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; line-height: 1.2; }
+        .card-score { position: absolute; top: 10px; right: 10px; padding: 5px 10px; border-radius: 5px; font-weight: 900; color: #000; z-index: 5; box-shadow: 0 2px 8px rgba(0,0,0,0.5); }
+    </style>
+</head>
+<body>
+
+    <div id="setup-bar">
+        <div class="input-group">
+            <label>CHANNEL</label>
+            <input type="text" id="channelInput" placeholder="Twitch Name">
+        </div>
+        <div class="input-group">
+            <label>MAX SONGS</label>
+            <input type="number" id="maxSongs" value="10" min="1" max="50">
+        </div>
+        <button id="lobbyBtn" onclick="toggleLobby()">Open Lobby</button>
+        <button id="gameBtn" onclick="startGame()" disabled>Start Game</button>
+        <button id="voteBtn" onclick="toggleVote()" style="display:none;">Open Voting</button>
+        <button id="nextBtn" onclick="nextSong()" style="display:none;">Next Song</button>
+    </div>
+
+    <div id="main-content">
+        <div id="status-text">Ready to begin?</div>
+        
+        <div id="player-container">
+            <iframe id="yt-player" width="720" height="405" src="" frameborder="0" allow="autoplay; encrypted-media" allowfullscreen></iframe>
+        </div>
+        <div id="vote-count">Votes: 0</div>
+        <div id="score-display">0.0</div>
+
+        <div class="grid-view" id="display-grid"></div>
+        
+        <button id="resetBtn" onclick="location.reload()" style="display:none; margin-top:40px; width: 300px;">Reset Everything</button>
+    </div>
+
+    <script>
+        let socket;
+        let queue = []; 
+        let gameState = 'idle'; 
+        let currentSongIndex = -1;
+        let currentVotes = {};
+
+        async function getTitle(videoId) {
+            try {
+                const res = await fetch(`https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId}&format=json`);
+                const data = await res.json();
+                return data.title;
+            } catch { return "YouTube Video"; }
+        }
+
+        function toggleLobby() {
+            const channel = document.getElementById('channelInput').value.trim().toLowerCase();
+            if (!channel) return alert("Enter channel");
+            gameState = 'lobby';
+            document.getElementById('lobbyBtn').disabled = true;
+            document.getElementById('channelInput').disabled = true;
+            document.getElementById('status-text').innerText = "LOBBY OPEN: Waiting for links...";
+            connectToTwitch(channel);
+        }
+
+        function removeSong(index, event) {
+            // Prevent the click from triggering the link if we're in lobby mode
+            if(event) event.preventDefault();
+            queue.splice(index, 1);
+            updateGrid();
+            if (queue.length === 0) document.getElementById('gameBtn').disabled = true;
+        }
+
+        async function updateGrid() {
+            const grid = document.getElementById('display-grid');
+            grid.innerHTML = "";
+            const list = (gameState === 'finished') ? [...queue].sort((a, b) => b.score - a.score) : queue;
+
+            for (let i = 0; i < list.length; i++) {
+                const item = list[i];
+                
+                // If game is finished, make the card a link. Otherwise it's just a div.
+                const card = document.createElement(gameState === 'finished' ? 'a' : 'div');
+                card.className = 'card' + (gameState === 'finished' ? ' clickable' : '');
+                
+                if (gameState === 'finished') {
+                    card.href = item.url;
+                    card.target = "_blank";
+                }
+
+                let scoreHtml = (gameState === 'finished') ? `<div class="card-score" style="background:${getColor(item.score)}">${item.score.toFixed(1)}</div>` : "";
+                let removeBtn = (gameState === 'lobby') ? `<button class="btn-danger" onclick="removeSong(${i}, event)">Remove</button>` : "";
+
+                card.innerHTML = `
+                    <img class="thumb" src="https://img.youtube.com/vi/${item.videoId}/mqdefault.jpg">
+                    ${scoreHtml}
+                    <div class="card-content">
+                        <div class="card-user"><span>${item.user}</span> ${removeBtn}</div>
+                        <div class="card-title">${item.title}</div>
+                    </div>`;
+                grid.appendChild(card);
+            }
+        }
+
+        function startGame() {
+            if (queue.length === 0) return;
+            gameState = 'playing';
+            document.getElementById('gameBtn').style.display = 'none';
+            document.getElementById('display-grid').style.display = 'none';
+            document.getElementById('player-container').style.display = 'block';
+            nextSong();
+        }
+
+        function nextSong() {
+            document.getElementById('yt-player').src = "";
+            currentSongIndex++;
+            if (currentSongIndex >= queue.length) { showStandings(); return; }
+            
+            gameState = 'playing';
+            currentVotes = {};
+
+            const scoreDisp = document.getElementById('score-display');
+            scoreDisp.innerText = "0.0";
+            scoreDisp.style.color = "#efeff1";
+            scoreDisp.style.display = 'none';
+            
+            document.getElementById('vote-count').innerText = "Votes: 0";
+            document.getElementById('vote-count').style.display = 'none';
+            document.getElementById('nextBtn').style.display = 'none';
+            document.getElementById('voteBtn').style.display = 'inline-block';
+            
+            const song = queue[currentSongIndex];
+            document.getElementById('status-text').innerText = `Now Playing: ${song.user}'s Pick`;
+            setTimeout(() => {
+                document.getElementById('yt-player').src = `https://www.youtube.com/embed/${song.videoId}?autoplay=1`;
+            }, 50);
+        }
+
+        function toggleVote() {
+            gameState = 'voting';
+            document.getElementById('voteBtn').style.display = 'none';
+            document.getElementById('nextBtn').style.display = 'inline-block';
+            document.getElementById('score-display').style.display = 'block';
+            document.getElementById('vote-count').style.display = 'block';
+            document.getElementById('status-text').innerText = "VOTING NOW (1-10)";
+        }
+
+        function updateAverage() {
+            const votes = Object.values(currentVotes);
+            document.getElementById('vote-count').innerText = `Votes: ${votes.length}`;
+            if (votes.length === 0) return;
+            const avg = votes.reduce((a, b) => a + b, 0) / votes.length;
+            const display = document.getElementById('score-display');
+            display.innerText = avg.toFixed(1);
+            display.style.color = getColor(avg);
+            queue[currentSongIndex].score = avg;
+        }
+
+        function getColor(s) { return s >= 7.5 ? "#00ff7f" : s >= 4.5 ? "#ffdf00" : "#ff4d4d"; }
+
+        function showStandings() {
+            document.getElementById('yt-player').src = "";
+            gameState = 'finished';
+            document.getElementById('status-text').innerText = "🏆 FINAL STANDINGS";
+            document.getElementById('player-container').style.display = 'none';
+            document.getElementById('score-display').style.display = 'none';
+            document.getElementById('vote-count').style.display = 'none';
+            document.getElementById('nextBtn').style.display = 'none';
+            document.getElementById('display-grid').style.display = 'grid';
+            document.getElementById('resetBtn').style.display = 'block';
+            updateGrid();
+        }
+
+        function connectToTwitch(channel) {
+            socket = new WebSocket('wss://irc-ws.chat.twitch.tv:443');
+            socket.onopen = () => {
+                socket.send('PASS SCHMOOPIE');
+                socket.send('NICK justinfan' + Math.floor(Math.random() * 10000));
+                socket.send(`JOIN #${channel}`);
+            };
+            socket.onmessage = async (event) => {
+                const data = event.data;
+                if (data.startsWith('PING')) { socket.send('PONG :tmi.twitch.tv'); return; }
+                const msgMatch = data.match(/:([^!]+)![^@]+@[^.]+\.tmi\.twitch\.tv PRIVMSG #([^ ]+) :(.*)/);
+                if (msgMatch) {
+                    const user = msgMatch[1];
+                    const message = msgMatch[3].trim();
+                    if (gameState === 'lobby') {
+                        const max = parseInt(document.getElementById('maxSongs').value);
+                        const vId = (/^.*(youtu.be\/|v\/|u\/\w\/|embed\/|watch\?v=|\&v=)([^#\&\?]*).*/.exec(message) || [])[2];
+                        
+                        if (vId && vId.length === 11 && queue.length < max) {
+                            const alreadySubmittedUser = queue.find(i => i.user === user);
+                            const alreadySubmittedVideo = queue.find(i => i.videoId === vId);
+                            
+                            if (!alreadySubmittedUser && !alreadySubmittedVideo) {
+                                const title = await getTitle(vId);
+                                queue.push({ user, url: message, videoId: vId, title, score: 0 });
+                                updateGrid();
+                                document.getElementById('gameBtn').disabled = false;
+                            }
+                        }
+                    }
+                    if (gameState === 'voting') {
+                        const val = parseInt(message);
+                        if (!isNaN(val) && val >= 1 && val <= 10) {
+                            currentVotes[user] = val;
+                            updateAverage();
+                        }
+                    }
+                }
+            };
+        }
+    </script>
+</body>
+</html>
